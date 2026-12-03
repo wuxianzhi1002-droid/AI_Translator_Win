@@ -52,6 +52,7 @@ struct AppSettings {
     auto_submit_enabled: bool, always_on_top: bool, network_diagnostics_enabled: bool,
     #[serde(default = "default_true")]
     launch_at_startup: bool,
+    network_direct: bool,
 }
 
 impl Default for AppSettings {
@@ -70,7 +71,7 @@ impl Default for AppSettings {
         Self { schema_version: 2, providers: vec![], selected_provider_id: None, selected_model_id: None,
             prompt_template: default_prompt(), languages: vec![zh.clone(), de, en, fr, formula], selected_language_id: Some(zh.id),
             additions: vec![none.clone(), formal, informal], selected_addition_id: Some(none.id), auto_submit_enabled: true,
-            always_on_top: false, network_diagnostics_enabled: false, launch_at_startup: true }
+            always_on_top: false, network_diagnostics_enabled: false, launch_at_startup: true, network_direct: false }
     }
 }
 
@@ -202,7 +203,7 @@ async fn translate_and_emit(app: tauri::AppHandle, settings: AppSettings, source
     if key.is_empty() { return Err("请先填写 API Key".to_string()); }
     let stream_app = app.clone();
     let status_app = app.clone();
-    match stream_request(&provider, &model, &key, &prompt, move |delta| {
+    match stream_request(&provider, &model, &key, &prompt, settings.network_direct, move |delta| {
         let _ = stream_app.emit("selection-delta", json!({"requestId": request_id, "delta": delta}));
     }, move || {
         status_app.state::<State>().active_translation_request.load(Ordering::SeqCst) == request_id
@@ -218,7 +219,7 @@ async fn translate_and_emit(app: tauri::AppHandle, settings: AppSettings, source
     }
 }
 
-async fn stream_request<F, C>(p: &ProviderConfig, model: &ModelConfig, key: &str, prompt: &str, mut on_delta: F, mut should_continue: C) -> Result<bool, String>
+async fn stream_request<F, C>(p: &ProviderConfig, model: &ModelConfig, key: &str, prompt: &str, network_direct: bool, mut on_delta: F, mut should_continue: C) -> Result<bool, String>
 where
     F: FnMut(String),
     C: FnMut() -> bool,
@@ -229,8 +230,11 @@ where
     let mut body = if p.api_style == "responses" { json!({"model":model.api_name,"input":prompt,"stream":true,"store":false}) }
         else { json!({"model":model.api_name,"messages":[{"role":"user","content":prompt}],"stream":true}) };
     apply_optimization(&mut body, p);
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(15))
+    let builder = reqwest::Client::builder().connect_timeout(Duration::from_secs(15));
+    // no_proxy bypasses reqwest environment and system proxy configuration only;
+    // OS-level VPN/TUN and transparent proxies are not controlled here.
+    let builder = if network_direct { builder.no_proxy() } else { builder };
+    let client = builder
         .build().map_err(|e| describe_network_error(&e, key, prompt))?;
     let response = client.post(url).bearer_auth(key).header("Accept", "text/event-stream, application/json").json(&body).send().await.map_err(|e| describe_network_error(&e, key, prompt))?;
     if !response.status().is_success() { let code=response.status(); let text=response.text().await.unwrap_or_default(); return Err(format!("请求失败（HTTP {code}）：{text}")); }
@@ -276,7 +280,7 @@ fn describe_network_error(error: &reqwest::Error, key: &str, prompt: &str) -> St
 
 #[cfg(test)]
 mod network_diagnostic_tests {
-    use super::redact_diagnostic;
+    use super::{redact_diagnostic, AppSettings};
 
     #[test]
     fn removes_secrets_and_url() {
@@ -284,6 +288,17 @@ mod network_diagnostic_tests {
         assert!(!output.contains("key123"));
         assert!(!output.contains("private prompt"));
         assert!(!output.contains("example.com"));
+    }
+
+    #[test]
+    fn old_settings_keep_proxy_mode_and_direct_mode_roundtrips() {
+        let old: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(!old.network_direct);
+        let mut settings = old;
+        settings.network_direct = true;
+        let serialized = serde_json::to_string(&settings).unwrap();
+        let restored: AppSettings = serde_json::from_str(&serialized).unwrap();
+        assert!(restored.network_direct);
     }
 }
 fn apply_optimization(body:&mut Value,p:&ProviderConfig){if !p.translation_optimizations_enabled{return} let Some(o)=body.as_object_mut() else{return};match(p.optimization_preset.as_str(),p.api_style.as_str()){("openAI"|"alibabaCloud"|"xiaomi","responses")=>{o.insert("reasoning".into(),json!({"effort":"none"}));},("openAI","chatCompletions")=>{o.insert("reasoning_effort".into(),json!("none"));},("alibabaCloud","chatCompletions")=>{o.insert("enable_thinking".into(),json!(false));},("zhipu"|"xiaomi","chatCompletions")=>{o.insert("thinking".into(),json!({"type":"disabled"}));},_=>{}}}
