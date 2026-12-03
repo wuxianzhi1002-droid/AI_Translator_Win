@@ -4,6 +4,7 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
+    error::Error as StdError,
     fs,
     path::PathBuf,
     sync::{
@@ -228,7 +229,10 @@ where
     let mut body = if p.api_style == "responses" { json!({"model":model.api_name,"input":prompt,"stream":true,"store":false}) }
         else { json!({"model":model.api_name,"messages":[{"role":"user","content":prompt}],"stream":true}) };
     apply_optimization(&mut body, p);
-    let response = reqwest::Client::new().post(url).bearer_auth(key).header("Accept", "text/event-stream, application/json").json(&body).send().await.map_err(|e| e.to_string())?;
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .build().map_err(|e| describe_network_error(&e, key, prompt))?;
+    let response = client.post(url).bearer_auth(key).header("Accept", "text/event-stream, application/json").json(&body).send().await.map_err(|e| describe_network_error(&e, key, prompt))?;
     if !response.status().is_success() { let code=response.status(); let text=response.text().await.unwrap_or_default(); return Err(format!("请求失败（HTTP {code}）：{text}")); }
     let mut stream = response.bytes_stream(); let mut buffer = String::new(); let mut got = false;
     while let Some(chunk) = stream.next().await {
@@ -237,6 +241,50 @@ where
         while let Some(pos) = buffer.find('\n') { let line=buffer[..pos].trim().to_string(); buffer.drain(..=pos); let data=line.strip_prefix("data:").unwrap_or(&line).trim(); if data.is_empty()||data=="[DONE]"{continue} if let Some(delta)=parse_delta(data,&p.api_style){if !should_continue(){return Ok(false)}got=true;on_delta(delta)} }
     }
     if !got { return Err("模型没有返回译文。".into()); } Ok(true)
+}
+
+fn redact_diagnostic(input: &str, key: &str, prompt: &str) -> String {
+    let mut result = input.to_string();
+    for secret in [key, prompt] {
+        if !secret.is_empty() { result = result.replace(secret, "[已隐藏]"); }
+    }
+    // URLs can contain credentials or tokens; do not expose them in diagnostics.
+    result.split_whitespace().map(|part| {
+        if part.contains("://") { "[地址已隐藏]" } else { part }
+    }).collect::<Vec<_>>().join(" ").chars().take(500).collect()
+}
+
+fn describe_network_error(error: &reqwest::Error, key: &str, prompt: &str) -> String {
+    let kind = if error.is_timeout() { "连接超时" }
+        else if error.is_connect() { "连接失败" }
+        else if error.is_request() { "请求发送失败" }
+        else { "网络请求失败" };
+    let mut causes = Vec::new();
+    let mut current: Option<&(dyn StdError + 'static)> = error.source();
+    while let Some(cause) = current {
+        let message = redact_diagnostic(&cause.to_string(), key, prompt);
+        if !message.is_empty() && causes.last() != Some(&message) { causes.push(message); }
+        if causes.len() >= 6 { break; }
+        current = cause.source();
+    }
+    if causes.is_empty() {
+        format!("{kind}。没有获得底层错误信息；请检查网络、代理和系统时间。")
+    } else {
+        format!("{kind}。详细原因：{}", causes.join(" → "))
+    }
+}
+
+#[cfg(test)]
+mod network_diagnostic_tests {
+    use super::redact_diagnostic;
+
+    #[test]
+    fn removes_secrets_and_url() {
+        let output = redact_diagnostic("failed https://user:pass@example.com/?token=abc key123 private prompt", "key123", "private prompt");
+        assert!(!output.contains("key123"));
+        assert!(!output.contains("private prompt"));
+        assert!(!output.contains("example.com"));
+    }
 }
 fn apply_optimization(body:&mut Value,p:&ProviderConfig){if !p.translation_optimizations_enabled{return} let Some(o)=body.as_object_mut() else{return};match(p.optimization_preset.as_str(),p.api_style.as_str()){("openAI"|"alibabaCloud"|"xiaomi","responses")=>{o.insert("reasoning".into(),json!({"effort":"none"}));},("openAI","chatCompletions")=>{o.insert("reasoning_effort".into(),json!("none"));},("alibabaCloud","chatCompletions")=>{o.insert("enable_thinking".into(),json!(false));},("zhipu"|"xiaomi","chatCompletions")=>{o.insert("thinking".into(),json!({"type":"disabled"}));},_=>{}}}
 fn parse_delta(data:&str,style:&str)->Option<String>{let v:Value=serde_json::from_str(data).ok()?;if style=="responses"{if v.get("type")?.as_str()?=="response.output_text.delta"{return v.get("delta")?.as_str().map(str::to_string)}}else{return v.pointer("/choices/0/delta/content")?.as_str().map(str::to_string)}None}

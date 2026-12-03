@@ -58,6 +58,11 @@ jobs:
         run: |
           npm run build
 
+      - name: Run Rust tests
+        shell: powershell
+        run: |
+          cargo test --release --manifest-path src-tauri/Cargo.toml
+
       - name: List generated files
         if: always()
         shell: powershell
