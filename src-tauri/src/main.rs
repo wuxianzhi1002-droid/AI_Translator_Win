@@ -79,7 +79,7 @@ fn default_true() -> bool { true }
 fn default_output_mode() -> String { "text".into() }
 
 #[derive(Clone)]
-struct PendingSelection { text: String, x: i32, y: i32 }
+struct PendingSelection { text: String, x: i32, y: i32, source_window: isize, source_pid: u32 }
 
 struct State {
     settings: Mutex<AppSettings>,
@@ -420,6 +420,8 @@ struct SelectionProbe {
     x: i32,
     y: i32,
     fallback_allowed: bool,
+    source_window: isize,
+    source_pid: u32,
 }
 
 #[cfg(windows)]
@@ -473,13 +475,13 @@ fn read_uia_selection(
 }
 
 #[cfg(windows)]
-fn show_selection_dot(app: &tauri::AppHandle, text: String, x: i32, y: i32) {
+fn show_selection_dot(app: &tauri::AppHandle, text: String, x: i32, y: i32, source_window: isize, source_pid: u32) {
     let state = app.state::<State>();
     if state.selection_pinned.load(Ordering::SeqCst) {
         return;
     }
     state.active_translation_request.store(0, Ordering::SeqCst);
-    *state.pending_selection.lock().unwrap() = Some(PendingSelection { text, x, y });
+    *state.pending_selection.lock().unwrap() = Some(PendingSelection { text, x, y, source_window, source_pid });
     if let Some(window) = app.get_webview_window("selection") {
         let _ = app.emit("selection-dot-ready", ());
         let _ = window.set_decorations(false);
@@ -519,7 +521,7 @@ fn selection_probe_worker(app: tauri::AppHandle, receiver: Receiver<SelectionPro
         if text.is_none() && !probe.fallback_allowed {
             continue;
         }
-        show_selection_dot(&app, text.unwrap_or_default(), probe.x, probe.y);
+        show_selection_dot(&app, text.unwrap_or_default(), probe.x, probe.y, probe.source_window, probe.source_pid);
     }
 }
 
@@ -528,7 +530,7 @@ fn start_mouse_selection_monitor(app: tauri::AppHandle) {
     {
         use windows::Win32::Foundation::POINT;
         use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
-        use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+        use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId};
 
         let (sender, receiver) = mpsc::sync_channel::<SelectionProbe>(4);
         let worker_app = app.clone();
@@ -573,11 +575,16 @@ fn start_mouse_selection_monitor(app: tauri::AppHandle) {
                         started_as_text && (double_click || dx >= 4 || dy >= 4);
                     let state = app.state::<State>();
                     if !started_in_app && !state.selection_pinned.load(Ordering::SeqCst) {
+                        let source = unsafe { GetForegroundWindow() };
+                        let mut source_pid = 0;
+                        unsafe { GetWindowThreadProcessId(source, Some(&mut source_pid)); }
                         let probe = SelectionProbe {
                             generation: state.selection_generation.load(Ordering::SeqCst),
                             x: cursor.x,
                             y: cursor.y,
                             fallback_allowed,
+                            source_window: source.0 as isize,
+                            source_pid,
                         };
                         let _ = sender.try_send(probe);
                     }
@@ -588,6 +595,33 @@ fn start_mouse_selection_monitor(app: tauri::AppHandle) {
             }
         });
     }
+}
+
+#[cfg(windows)]
+fn restore_selection_source(pending: &PendingSelection) -> Result<(), String> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId, IsWindow, SetForegroundWindow};
+    let target = HWND(pending.source_window as *mut std::ffi::c_void);
+    unsafe {
+        if pending.source_window == 0 || pending.source_pid == 0 || pending.source_pid == std::process::id() || !IsWindow(Some(target)).as_bool() {
+            return Err("原选区窗口不可用，请重新选择文字".into());
+        }
+        let mut target_pid = 0;
+        GetWindowThreadProcessId(target, Some(&mut target_pid));
+        if target_pid != pending.source_pid {
+            return Err("原选区窗口已改变，请重新选择文字".into());
+        }
+        let current = GetForegroundWindow();
+        let mut current_pid = 0;
+        GetWindowThreadProcessId(current, Some(&mut current_pid));
+        if current != target && current_pid != std::process::id() {
+            return Err("当前窗口已改变，请重新选择文字".into());
+        }
+        if current != target && !SetForegroundWindow(target).as_bool() {
+            return Err("无法恢复原选区窗口，请重新选择文字".into());
+        }
+    }
+    Ok(())
 }
 fn popup_size(source_len: u32, result_len: u32, source_lines: u32, result_lines: u32) -> (f64, f64) {
     let longest = source_len.max(result_len);
@@ -604,6 +638,15 @@ async fn open_selection_popup(app: tauri::AppHandle, state: tauri::State<'_, Sta
     let generation = state.selection_generation.load(Ordering::SeqCst);
     let mut pending = state.pending_selection.lock().unwrap().clone().ok_or("没有可翻译的选中文字")?;
     if pending.text.trim().is_empty() {
+        #[cfg(windows)]
+        {
+            restore_selection_source(&pending)?;
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            if state.selection_generation.load(Ordering::SeqCst) != generation {
+                return Err("选区已经改变".into());
+            }
+            restore_selection_source(&pending)?;
+        }
         let text = capture_selection().await?;
         if state.selection_generation.load(Ordering::SeqCst) != generation {
             return Err("选区已经改变".into());

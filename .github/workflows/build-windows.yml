@@ -53,6 +53,10 @@ jobs:
         run: |
           npm install
 
+      - name: Test red-dot interaction
+        shell: powershell
+        run: node --test tests/dot-trigger.test.mjs
+
       - name: Build Tauri application
         shell: powershell
         run: |

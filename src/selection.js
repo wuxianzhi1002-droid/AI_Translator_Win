@@ -268,7 +268,6 @@ async function init() {
     $('#status').textContent = '失败：' + (payload.message || '未知错误');
   });
 
-  $('#selection-dot').addEventListener('mouseenter', openFromDot);
   $('#selection-dot').addEventListener('click', openFromDot);
   $('#language').addEventListener('change', startTranslation);
   $('#addition').addEventListener('change', startTranslation);
