@@ -55,7 +55,7 @@ jobs:
 
       - name: Test red-dot interaction
         shell: powershell
-        run: node --test tests/dot-trigger.test.mjs
+        run: node --test tests/dot-trigger.test.mjs tests/taskbar-policy.test.mjs
 
       - name: Build Tauri application
         shell: powershell

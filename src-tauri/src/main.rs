@@ -485,6 +485,7 @@ fn show_selection_dot(app: &tauri::AppHandle, text: String, x: i32, y: i32, sour
     if let Some(window) = app.get_webview_window("selection") {
         let _ = app.emit("selection-dot-ready", ());
         let _ = window.set_decorations(false);
+        let _ = window.set_skip_taskbar(true);
         let _ = window.set_resizable(false);
         let _ = window.set_size(tauri::LogicalSize::new(18.0, 18.0));
         let _ = window.set_position(tauri::PhysicalPosition::new(x + 7, y + 9));
@@ -660,6 +661,7 @@ async fn open_selection_popup(app: tauri::AppHandle, state: tauri::State<'_, Sta
     let source_lines = pending.text.lines().count().max(1) as u32;
     let (width, height) = popup_size(source_len, 0, source_lines, 1);
     window.set_decorations(true).map_err(|e| e.to_string())?;
+    window.set_skip_taskbar(true).map_err(|e| e.to_string())?;
     window.set_resizable(true).map_err(|e| e.to_string())?;
     window.set_size(tauri::LogicalSize::new(width, height)).map_err(|e| e.to_string())?;
     window.set_position(tauri::PhysicalPosition::new(pending.x + 14, pending.y + 16)).map_err(|e| e.to_string())?;
