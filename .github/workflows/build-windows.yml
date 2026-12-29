@@ -53,10 +53,19 @@ jobs:
         run: |
           npm install
 
+      - name: Test red-dot interaction
+        shell: powershell
+        run: node --test tests/dot-trigger.test.mjs tests/taskbar-policy.test.mjs
+
       - name: Build Tauri application
         shell: powershell
         run: |
           npm run build
+
+      - name: Run Rust tests
+        shell: powershell
+        run: |
+          cargo test --release --manifest-path src-tauri/Cargo.toml
 
       - name: List generated files
         if: always()
